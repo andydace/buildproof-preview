@@ -4677,6 +4677,56 @@ return `
     // IDs and checklist labels are stored data. Encode them before placing them
     // inside inline event-handler attributes, then decode at the call boundary.
     function pvEventArg(value) { return encodeURIComponent(String(value ?? '')).replace(/'/g, '%27'); }
+    // Large report documents (including embedded photographs) are kept in IndexedDB.
+    // localStorage retains only lightweight report-history metadata.
+    const PV_REPORT_DB = 'PlotVaultReportFiles';
+    const PV_REPORT_STORE = 'reports';
+    let pvReportDbPromise = null;
+    function pvOpenReportDb() {
+      if (!('indexedDB' in window)) return Promise.reject(new Error('IndexedDB is not supported'));
+      if (!pvReportDbPromise) pvReportDbPromise = new Promise((resolve, reject) => {
+        const request = indexedDB.open(PV_REPORT_DB, 1);
+        request.onupgradeneeded = () => { const db = request.result; if (!db.objectStoreNames.contains(PV_REPORT_STORE)) db.createObjectStore(PV_REPORT_STORE, { keyPath: 'id' }); };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error || new Error('Could not open report storage'));
+        request.onblocked = () => reject(new Error('Report storage is busy in another tab'));
+      });
+      return pvReportDbPromise;
+    }
+    async function pvStoreReportHtml(id, html) {
+      const db = await pvOpenReportDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(PV_REPORT_STORE, 'readwrite');
+        tx.objectStore(PV_REPORT_STORE).put({ id: String(id), html: String(html), savedAt: new Date().toISOString() });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error('Could not save report file'));
+        tx.onabort = () => reject(tx.error || new Error('Report save was cancelled'));
+      });
+    }
+    async function pvGetReportHtml(report) {
+      if (report && typeof report.html === 'string' && report.html) return report.html;
+      if (!report || !report.id || !report.htmlStored) throw new Error('Saved report file is not available');
+      const db = await pvOpenReportDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(PV_REPORT_STORE, 'readonly');
+        const request = tx.objectStore(PV_REPORT_STORE).get(String(report.id));
+        request.onsuccess = () => request.result && request.result.html ? resolve(request.result.html) : reject(new Error('Saved report file could not be found on this device'));
+        request.onerror = () => reject(request.error || new Error('Could not read saved report'));
+      });
+    }
+    async function pvMigrateLegacyReports() {
+      const legacy = reportHistory.filter(r => r && typeof r.html === 'string' && r.html);
+      for (const report of legacy) {
+        try {
+          await pvStoreReportHtml(report.id, report.html);
+          const oldHtml = report.html;
+          delete report.html;
+          report.htmlStored = true;
+          if (!saveData()) { report.html = oldHtml; delete report.htmlStored; console.warn('Legacy report retained in existing workspace; metadata save failed'); break; }
+        } catch (error) { console.warn('Legacy report migration deferred; original report retained', error); break; }
+      }
+      renderReports();
+    }
     function renderReports() {
       const eligible = document.getElementById('report-eligible-list');
       const history = document.getElementById('report-history-list');
@@ -4690,7 +4740,7 @@ return `
         return `<div class="card"><div class="row"><strong style="color:var(--navy)">${escapeHTML(p.number)}</strong><span class="badge ${ready?'badge-green':'badge-amber'}">${ready?'Ready':'Draft available'}</span></div><div style="font-size:12.5px;color:var(--muted);margin:6px 0 12px">${escapeHTML(project.name)} · ${approved}/${items.length} items approved</div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary btn-sm" onclick="generatePlotReport(decodeURIComponent('${pvEventArg(p.id)}'))">Generate / Print report</button><button class="btn btn-secondary btn-sm" onclick="openChecklist(decodeURIComponent('${pvEventArg(p.id)}'))">Review checklist</button></div></div>`;
       }).join('') : '<div class="empty-state"><div class="ic">📄</div>No plots available. Add a plot and complete its Part L checklist to generate a report.</div>';
       const validReports = reportHistory.filter(report => report && typeof report === 'object' && !Array.isArray(report));
-      history.innerHTML = validReports.length ? [...validReports].reverse().map(r => `<div class="card"><div class="row"><strong style="color:var(--navy)">${escapeHTML(r.plotNumber || 'Plot')} · Part L</strong><span class="badge ${r.status==='Draft'?'badge-amber':'badge-blue'}">${escapeHTML(r.status || 'Generated')}</span></div><div style="font-size:12px;color:var(--muted);margin:6px 0 12px">${escapeHTML(r.projectName || 'Project not recorded')} · ${escapeHTML(r.generatedAt || 'Date not recorded')}</div><div style="display:flex;gap:8px"><button class="btn btn-secondary btn-sm" onclick="openSavedReport(decodeURIComponent('${pvEventArg(r.id)}'))" ${typeof r.html === 'string' && r.html ? '' : 'disabled'}>Open / Print</button><button class="btn btn-secondary btn-sm" onclick="downloadReportHTML(decodeURIComponent('${pvEventArg(r.id)}'))" ${typeof r.html === 'string' && r.html ? '' : 'disabled'}>Download HTML</button><button class="btn btn-primary btn-sm" onclick="shareSavedReport(decodeURIComponent('${pvEventArg(r.id)}'))" ${typeof r.html === 'string' && r.html ? '' : 'disabled'}>Share report file</button></div></div>`).join('') : '<div class="empty-state"><div class="ic">🗂️</div>No reports have been generated yet.</div>';
+      history.innerHTML = validReports.length ? [...validReports].reverse().map(r => `<div class="card"><div class="row"><strong style="color:var(--navy)">${escapeHTML(r.plotNumber || 'Plot')} · Part L</strong><span class="badge ${r.status==='Draft'?'badge-amber':'badge-blue'}">${escapeHTML(r.status || 'Generated')}</span></div><div style="font-size:12px;color:var(--muted);margin:6px 0 12px">${escapeHTML(r.projectName || 'Project not recorded')} · ${escapeHTML(r.generatedAt || 'Date not recorded')}</div><div style="display:flex;gap:8px"><button class="btn btn-secondary btn-sm" onclick="openSavedReport(decodeURIComponent('${pvEventArg(r.id)}'))" ${((typeof r.html === 'string' && r.html) || r.htmlStored) ? '' : 'disabled'}>Open / Print</button><button class="btn btn-secondary btn-sm" onclick="downloadReportHTML(decodeURIComponent('${pvEventArg(r.id)}'))" ${((typeof r.html === 'string' && r.html) || r.htmlStored) ? '' : 'disabled'}>Download HTML</button><button class="btn btn-primary btn-sm" onclick="shareSavedReport(decodeURIComponent('${pvEventArg(r.id)}'))" ${((typeof r.html === 'string' && r.html) || r.htmlStored) ? '' : 'disabled'}>Share report file</button></div></div>`).join('') : '<div class="empty-state"><div class="ic">🗂️</div>No reports have been generated yet.</div>';
     }
     function buildReportDocument(plot) {
       const project = projects[plot.projectId] || {};
@@ -4936,19 +4986,20 @@ input:focus,textarea:focus,select:focus {
       return true;
     }
 
-    function generatePlotReport(plotId) {
+    async function generatePlotReport(plotId) {
       const plot = plots[plotId]; if (!plot) return;
       const items = Array.isArray(plot.checklist) ? plot.checklist.filter(item => Array.isArray(item)) : [];
       const isDraft = !items.length || items.some(i => i[1] !== 'done');
       const project = projects[plot.projectId] || {};
-      const record = { id:'report_'+Date.now(), plotId, projectId:plot.projectId, plotNumber:plot.number, projectName:project.name || '', sapAssessor:project.sapAssessor || '', sapAssessorEmail:project.sapAssessorEmail || '', generatedAt:new Date().toLocaleString('en-GB'), status:isDraft?'Draft':'Approved', html:buildReportDocument(plot) };
+      const reportId = 'report_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+      const html = buildReportDocument(plot);
+      const record = { id:reportId, plotId, projectId:plot.projectId, plotNumber:plot.number, projectName:project.name || '', sapAssessor:project.sapAssessor || '', sapAssessorEmail:project.sapAssessorEmail || '', generatedAt:new Date().toLocaleString('en-GB'), status:isDraft?'Draft':'Approved', htmlStored:true };
+      try { await pvStoreReportHtml(reportId, html); }
+      catch (error) { console.error('Report file could not be saved separately', error); toast('Report could not be saved. Your photographs and existing data have been left unchanged. Please export a backup and try again.'); return; }
       reportHistory.push(record);
-      if (!saveData()) {
-        reportHistory.pop();
-        return;
-      }
+      if (!saveData()) { reportHistory.pop(); toast('The report file was created but its history entry could not be saved. Your existing workspace has been retained.'); return; }
       renderReports();
-      try { if (!pvOpenReportWindow(record.html, true)) toast('Report saved to history. Allow pop-ups to open the print view.'); }
+      try { if (!pvOpenReportWindow(html, true)) toast('Report saved to history. Allow pop-ups to open the print view.'); }
       catch (error) { console.error('Generated report could not be opened safely', error); toast('Report saved, but the print view could not be opened safely'); }
     }
     async function shareSavedReport(id) {
@@ -4959,7 +5010,7 @@ input:focus,textarea:focus,select:focus {
         const recipient = r.sapAssessorEmail || project.sapAssessorEmail || '';
         if (!recipient) { toast('Add the SAP Assessor email in Project Details → Edit first'); return; }
         const safePlot = String(r.plotNumber || 'Plot').replace(/[^a-z0-9_-]+/gi, '-');
-        const safeHtml = pvSanitizeReportHtml(r.html);
+        const safeHtml = pvSanitizeReportHtml(await pvGetReportHtml(r));
         const file = new File([safeHtml], `PlotVault-${safePlot}-Part-L-Report.html`, { type: 'text/html' });
         const shareData = {
           files: [file],
@@ -4979,12 +5030,15 @@ input:focus,textarea:focus,select:focus {
       }
     }
     function emailSavedReport(id) { shareSavedReport(id); }
-    function openSavedReport(id) { const r=reportHistory.find(x=>x.id===id); if(!r)return; try { if(!pvOpenReportWindow(r.html,true)) toast('Allow pop-ups to open the report'); } catch(error) { console.error('Saved report could not be opened safely',error); toast('This saved report is invalid or unsafe to open'); } }
-    function downloadReportHTML(id) {
-      const r = reportHistory.find(x => x.id === id);
-      if (!r) return;
+    async function openSavedReport(id) {
+      const r = reportHistory.find(x => x && x.id === id); if (!r) return;
+      try { const html = await pvGetReportHtml(r); if (!pvOpenReportWindow(html, true)) toast('Allow pop-ups to open the report'); }
+      catch (error) { console.error('Saved report could not be opened', error); toast('The saved report file is unavailable on this device'); }
+    }
+    async function downloadReportHTML(id) {
+      const r = reportHistory.find(x => x && x.id === id); if (!r) return;
       try {
-        const safeHtml = pvSanitizeReportHtml(r.html);
+        const safeHtml = pvSanitizeReportHtml(await pvGetReportHtml(r));
         const blob = new Blob([safeHtml], { type: 'text/html' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -5018,9 +5072,18 @@ input:focus,textarea:focus,select:focus {
       toast('Settings saved');
       renderSettings();
     }
-    function exportBackup() {
-      const payload={version:PLOTVAULT_VERSION,exportedAt:new Date().toISOString(),projects,plots,reportHistory,appSettings};
-      const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='PlotVault-backup-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);toast('Backup downloaded');
+    async function exportBackup() {
+      try {
+        const reportsForBackup = [];
+        for (const report of reportHistory) {
+          const copy = { ...report };
+          if (copy.htmlStored || (typeof copy.html === 'string' && copy.html)) copy.html = await pvGetReportHtml(report);
+          delete copy.htmlStored;
+          reportsForBackup.push(copy);
+        }
+        const payload={version:PLOTVAULT_VERSION,exportedAt:new Date().toISOString(),projects,plots,reportHistory:reportsForBackup,appSettings};
+        const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='PlotVault-backup-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);toast('Backup downloaded');
+      } catch (error) { console.error('Backup export failed', error); toast('Backup could not include all saved reports. No existing data has been changed.'); }
     }
     function importBackup() {
       const input = document.getElementById('backup-file');
@@ -5131,6 +5194,8 @@ input:focus,textarea:focus,select:focus {
 
     /* ---------------- BOOT ---------------- */
     loadData();
+    // Migrate existing inline reports only after their separate copy is verified.
+    pvMigrateLegacyReports().catch(error => console.warn('Report migration deferred', error));
 
     go('login', false);
     enhanceKeyboardAccess();
