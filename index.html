@@ -4720,10 +4720,11 @@ return `
       try {
         // Copy every legacy document first. Do not remove any original until all copies exist.
         for (const report of legacy) await pvStoreReportHtml(report.id, report.html);
+        const originals = legacy.map(report => report.html);
         legacy.forEach(report => { delete report.html; report.htmlStored = true; });
         if (!saveData()) {
-          legacy.forEach(report => { report.html = ''; delete report.htmlStored; });
-          console.error('Legacy report metadata could not be saved; report migration stopped');
+          legacy.forEach((report, index) => { report.html = originals[index]; delete report.htmlStored; });
+          console.error('Legacy report metadata could not be saved; original report data restored in memory');
           toast('Existing reports have not been migrated. Please export a backup before trying again.');
         }
       } catch (error) {
