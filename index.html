@@ -4716,14 +4716,18 @@ return `
     }
     async function pvMigrateLegacyReports() {
       const legacy = reportHistory.filter(r => r && typeof r.html === 'string' && r.html);
-      for (const report of legacy) {
-        try {
-          await pvStoreReportHtml(report.id, report.html);
-          const oldHtml = report.html;
-          delete report.html;
-          report.htmlStored = true;
-          if (!saveData()) { report.html = oldHtml; delete report.htmlStored; console.warn('Legacy report retained in existing workspace; metadata save failed'); break; }
-        } catch (error) { console.warn('Legacy report migration deferred; original report retained', error); break; }
+      if (!legacy.length) { renderReports(); return; }
+      try {
+        // Copy every legacy document first. Do not remove any original until all copies exist.
+        for (const report of legacy) await pvStoreReportHtml(report.id, report.html);
+        legacy.forEach(report => { delete report.html; report.htmlStored = true; });
+        if (!saveData()) {
+          legacy.forEach(report => { report.html = ''; delete report.htmlStored; });
+          console.error('Legacy report metadata could not be saved; report migration stopped');
+          toast('Existing reports have not been migrated. Please export a backup before trying again.');
+        }
+      } catch (error) {
+        console.warn('Legacy report migration deferred; original report records retained', error);
       }
       renderReports();
     }
@@ -4964,9 +4968,9 @@ input:focus,textarea:focus,select:focus {
       return '<!doctype html>\n' + doc.documentElement.outerHTML;
     }
 
-    function pvOpenReportWindow(html, autoPrint = true) {
+    function pvOpenReportWindow(html, autoPrint = true, existingWindow = null) {
       const safeHtml = pvSanitizeReportHtml(html);
-      const win = window.open('', '_blank');
+      const win = existingWindow || window.open('', '_blank');
       if (!win) return false;
       win.document.open();
       win.document.write(safeHtml);
@@ -4991,15 +4995,17 @@ input:focus,textarea:focus,select:focus {
       const items = Array.isArray(plot.checklist) ? plot.checklist.filter(item => Array.isArray(item)) : [];
       const isDraft = !items.length || items.some(i => i[1] !== 'done');
       const project = projects[plot.projectId] || {};
+      const reportWindow = window.open('', '_blank');
+      if (!reportWindow) { toast('Allow pop-ups to open the report'); return; }
       const reportId = 'report_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
       const html = buildReportDocument(plot);
       const record = { id:reportId, plotId, projectId:plot.projectId, plotNumber:plot.number, projectName:project.name || '', sapAssessor:project.sapAssessor || '', sapAssessorEmail:project.sapAssessorEmail || '', generatedAt:new Date().toLocaleString('en-GB'), status:isDraft?'Draft':'Approved', htmlStored:true };
       try { await pvStoreReportHtml(reportId, html); }
-      catch (error) { console.error('Report file could not be saved separately', error); toast('Report could not be saved. Your photographs and existing data have been left unchanged. Please export a backup and try again.'); return; }
+      catch (error) { try { reportWindow.close(); } catch (closeError) {} console.error('Report file could not be saved separately', error); toast('Report could not be saved. Your photographs and existing data have been left unchanged. Please export a backup and try again.'); return; }
       reportHistory.push(record);
-      if (!saveData()) { reportHistory.pop(); toast('The report file was created but its history entry could not be saved. Your existing workspace has been retained.'); return; }
+      if (!saveData()) { reportHistory.pop(); try { reportWindow.close(); } catch (closeError) {} toast('The report file was created but its history entry could not be saved. Your existing workspace has been retained.'); return; }
       renderReports();
-      try { if (!pvOpenReportWindow(html, true)) toast('Report saved to history. Allow pop-ups to open the print view.'); }
+      try { if (!pvOpenReportWindow(html, true, reportWindow)) toast('Report saved to history. Allow pop-ups to open the print view.'); }
       catch (error) { console.error('Generated report could not be opened safely', error); toast('Report saved, but the print view could not be opened safely'); }
     }
     async function shareSavedReport(id) {
@@ -5032,8 +5038,10 @@ input:focus,textarea:focus,select:focus {
     function emailSavedReport(id) { shareSavedReport(id); }
     async function openSavedReport(id) {
       const r = reportHistory.find(x => x && x.id === id); if (!r) return;
-      try { const html = await pvGetReportHtml(r); if (!pvOpenReportWindow(html, true)) toast('Allow pop-ups to open the report'); }
-      catch (error) { console.error('Saved report could not be opened', error); toast('The saved report file is unavailable on this device'); }
+      const reportWindow = window.open('', '_blank');
+      if (!reportWindow) { toast('Allow pop-ups to open the report'); return; }
+      try { const html = await pvGetReportHtml(r); if (!pvOpenReportWindow(html, true, reportWindow)) toast('Allow pop-ups to open the report'); }
+      catch (error) { try { reportWindow.close(); } catch (closeError) {} console.error('Saved report could not be opened', error); toast('The saved report file is unavailable on this device'); }
     }
     async function downloadReportHTML(id) {
       const r = reportHistory.find(x => x && x.id === id); if (!r) return;
