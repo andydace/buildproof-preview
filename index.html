@@ -5092,7 +5092,7 @@ input:focus,textarea:focus,select:focus {
       if (!confirm('Restore this backup? It will replace the current projects, plots, settings and report history.')) return;
 
       const reader = new FileReader();
-      reader.onload = () => {
+      reader.onload = async () => {
         try {
           const data = JSON.parse(reader.result);
           if (!data || typeof data !== 'object' || Array.isArray(data) ||
@@ -5120,12 +5120,16 @@ input:focus,textarea:focus,select:focus {
             if (!Array.isArray(plot.gallery)) plot.gallery = [];
             if (!Array.isArray(plot.timeline)) plot.timeline = [];
           });
-          importedReports.forEach((report, index) => {
+          for (let index = 0; index < importedReports.length; index++) {
+            const report = importedReports[index];
             if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error('Invalid report record');
-            if (typeof report.html !== 'string') throw new Error('A saved report is missing its report document');
+            if (typeof report.html !== 'string' || !report.html) throw new Error('A saved report is missing its report document');
             report.html = pvSanitizeReportHtml(report.html);
             if (!report.id) report.id = 'imported_report_' + index + '_' + Date.now();
-          });
+            await pvStoreReportHtml(report.id, report.html);
+            delete report.html;
+            report.htmlStored = true;
+          }
 
           const previous = {
             projects, plots, reportHistory, appSettings
